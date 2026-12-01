@@ -10,11 +10,12 @@ import { fileURLToPath } from 'node:url';
 const root = dirname(fileURLToPath(import.meta.url)) + '/..';
 const svg = readFileSync(resolve(root, 'assets/icon.svg'), 'utf8');
 
+// 注意：resvg 2.6.2 中传入 shapeRendering: 'geometricPrecision' 会让 fitTo
+// 缩放失效（始终输出 SVG 原始 512×512），因此这里只保留 fitTo。
 const sizes = [16, 32, 48, 128];
 for (const size of sizes) {
   const resvg = new Resvg(svg, {
-    fitTo: { mode: 'width', value: size },
-    shapeRendering: 'geometricPrecision'
+    fitTo: { mode: 'width', value: size }
   });
   const out = resolve(root, `assets/icon-${size}.png`);
   writeFileSync(out, resvg.render().asPng());

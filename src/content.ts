@@ -1,4 +1,14 @@
 import { CSS } from './style';
+import {
+  toHttpUrl,
+  parseSrcset,
+  extractUrls,
+  matchLinks,
+  findRanges,
+  escapeHtml,
+  dedupe,
+  clamp
+} from './utils';
 
 /* ============================================================
  * Link Collection 内容脚本
@@ -84,11 +94,9 @@ function init(): void {
   let panel: HTMLDivElement | null = null;
   let listEl: HTMLDivElement | null = null; // 滚动视口
   let matchEl: HTMLSpanElement | null = null; // 搜索框内的匹配数徽章
-  let countEl: HTMLSpanElement | null = null;
   let linkMap: Record<CatKey, string[]> = createEmptyMap();
   let activeTab: CatKey = 'image';
   let searchQuery = '';
-  let filteredLinks: string[] = [];
   let lazyObserver: IntersectionObserver | null = null;
 
   /* ---------- 工具函数 ---------- */
@@ -104,43 +112,7 @@ function init(): void {
     };
   }
 
-  /** 仅保留 http/https 绝对链接（排除空值、纯锚点等无效引用）
-   *  base 为解析基准：默认主页面地址，iframe/Shadow DOM 内使用其文档自身的 baseURI */
-  function toHttpUrl(
-    raw: string | null | undefined,
-    base: string = location.href
-  ): string | null {
-    if (!raw || !raw.trim()) return null;
-    if (raw.trimStart().startsWith('#')) return null;
-    try {
-      const u = new URL(raw, base);
-      return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function parseSrcset(srcset: string): string[] {
-    return srcset
-      .split(',')
-      .map((part) => part.trim().split(/\s+/)[0])
-      .filter(Boolean);
-  }
-
-  function dedupe(arr: string[]): string[] {
-    return Array.from(new Set(arr));
-  }
-
   /* ---------- 链接识别 ---------- */
-
-  /** 从 CSS 文本中提取所有 url(...) 引用 */
-  function extractUrls(cssText: string): string[] {
-    const out: string[] = [];
-    const re = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(cssText))) out.push(m[2]);
-    return out;
-  }
 
   /** 递归收集扫描根：主文档、同源 iframe 文档、开放的 Shadow Root。
    *  诸如禅道等系统会把编辑器/弹窗渲染在 iframe 或 Shadow DOM 中，
@@ -295,7 +267,7 @@ function init(): void {
     for (const root of collectScanRoots()) {
       scanRoot(root, result);
 
-      // 样式表（CSSOM）：background-image、@font-face、@import
+      // 样式表（CSSOM）：@font-face / @import / 任意 url() 属性
       // 仅 Document 有 styleSheets；可覆盖 <style> 标签与同源外链 CSS；
       // 相对引用以该样式表的地址为基准解析（正确处理 CSS 内的相对路径）
       if (root instanceof Document) {
@@ -314,20 +286,46 @@ function init(): void {
               if (FONT_EXT_RE.test(url)) result.font.push(url);
               else if (IMAGE_EXT_RE.test(url)) result.image.push(url);
             };
-            for (const rule of Array.from(rules)) {
-              if (rule instanceof CSSFontFaceRule) {
-                extractUrls(rule.style.getPropertyValue('src')).forEach(
-                  pushCssUrl
-                );
-              } else if (rule instanceof CSSImportRule) {
-                const url = toHttpUrl(rule.href, cssBase);
-                if (url) result.css.push(url);
-              } else if (rule instanceof CSSStyleRule) {
-                extractUrls(rule.style.backgroundImage || '').forEach(
-                  pushCssUrl
-                );
+
+            /** 递归遍历规则：@media / @supports / @layer 等分组规则内的
+             *  资源，以及同源 @import 的内部规则，此前都会被漏掉。 */
+            const walkRules = (ruleList: CSSRuleList): void => {
+              for (const rule of Array.from(ruleList)) {
+                if (rule instanceof CSSImportRule) {
+                  const url = toHttpUrl(rule.href, cssBase);
+                  if (url) result.css.push(url);
+                  // 同源导入表可继续解析；跨域访问 cssRules 会抛错
+                  try {
+                    if (rule.styleSheet?.cssRules) {
+                      walkRules(rule.styleSheet.cssRules);
+                    }
+                  } catch {
+                    /* 跨域样式表无权读取 */
+                  }
+                  continue;
+                }
+                // CSSStyleRule / CSSFontFaceRule / CSSKeyframeRule 等规则
+                // 统一遍历声明块中的所有 url()，不再局限于 background-image / src
+                const style = (rule as CSSStyleRule).style;
+                if (style) {
+                  for (let i = 0; i < style.length; i++) {
+                    extractUrls(style.getPropertyValue(style[i])).forEach(
+                      pushCssUrl
+                    );
+                  }
+                }
+                // 分组规则（@media / @supports / @layer / @container / @keyframes）
+                const grouped = rule as CSSGroupingRule;
+                if (grouped.cssRules) {
+                  try {
+                    walkRules(grouped.cssRules);
+                  } catch {
+                    /* 规则列表不可读时跳过 */
+                  }
+                }
               }
-            }
+            };
+            walkRules(rules);
           }
         } catch {
           /* 某些环境访问 styleSheets 可能受限，忽略 */
@@ -362,10 +360,6 @@ function init(): void {
   } catch {
     fab.style.left = 'calc(100vw - 82px)';
     fab.style.top = '45vh';
-  }
-
-  function clamp(v: number, min: number, max: number): number {
-    return Math.min(Math.max(v, min), max);
   }
 
   // 拖拽 + 点击区分
@@ -409,6 +403,15 @@ function init(): void {
         );
       } catch { /* noop */ }
     }
+  });
+  fab.addEventListener('pointercancel', (e) => {
+    // 触摸被系统手势打断时不会触发 pointerup，必须手动复位，
+    // 否则 dragging 会一直为 true，之后的移动都会误判成拖拽。
+    dragging = false;
+    moved = false;
+    try {
+      fab.releasePointerCapture(e.pointerId);
+    } catch { /* noop */ }
   });
 
   /* ---------- 主流程 ---------- */
@@ -463,7 +466,7 @@ function init(): void {
     title.textContent = 'Link Collection';
     titleWrap.append(titleIcon, title);
 
-    countEl = document.createElement('span');
+    const countEl = document.createElement('span');
     countEl.className = 'lc-count';
     countEl.innerHTML = `共 <b>${total}</b> 条`;
 
@@ -562,46 +565,14 @@ function init(): void {
     panel = null;
     listEl = null;
     matchEl = null;
-    countEl = null;
+    // 断开懒加载观察器，避免持有已移除的 DOM 节点；清空搜索词，
+    // 否则下次打开时搜索框为空但列表仍被旧关键词过滤。
+    lazyObserver?.disconnect();
+    lazyObserver = null;
+    searchQuery = '';
   }
 
-  /* ---------- 搜索 / 虚拟列表 ---------- */
-
-  /** 模糊检索：忽略大小写的子串匹配，支持空格分隔多个关键词（需全部命中） */
-  function matchLinks(links: string[], query: string): string[] {
-    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return links;
-    return links.filter((url) => {
-      const lower = url.toLowerCase();
-      return tokens.every((t) => lower.includes(t));
-    });
-  }
-
-  /** 计算所有关键词在文本中的高亮区间（忽略大小写，合并重叠） */
-  function findRanges(text: string, tokens: string[]): Array<[number, number]> {
-    const lower = text.toLowerCase();
-    const ranges: Array<[number, number]> = [];
-    for (const t of tokens) {
-      if (!t) continue;
-      const lt = t.toLowerCase();
-      let i = lower.indexOf(lt);
-      while (i !== -1) {
-        ranges.push([i, i + lt.length]);
-        i = lower.indexOf(lt, i + lt.length);
-      }
-    }
-    ranges.sort((a, b) => a[0] - b[0]);
-    const merged: Array<[number, number]> = [];
-    for (const r of ranges) {
-      const last = merged[merged.length - 1];
-      if (last && r[0] <= last[1]) {
-        last[1] = Math.max(last[1], r[1]);
-      } else {
-        merged.push([r[0], r[1]]);
-      }
-    }
-    return merged;
-  }
+  /* ---------- 搜索 / 列表渲染 ---------- */
 
   /** 渲染链接文本，命中部分用 <mark> 高亮 */
   function buildHighlighted(url: string): Node {
@@ -650,14 +621,6 @@ function init(): void {
 
   function activeTabIsEmpty(): boolean {
     return linkMap[activeTab].length === 0;
-  }
-
-  function escapeHtml(s: string): string {
-    return s
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
   }
 
   /** 创建媒体播放器（视频卡片 / 音频胶囊），preload=none 点击播放才请求 */
@@ -783,7 +746,7 @@ function init(): void {
   function renderList(): void {
     if (!listEl) return;
     const links = linkMap[activeTab];
-    filteredLinks = matchLinks(links, searchQuery);
+    const filteredLinks = matchLinks(links, searchQuery);
     // 检索时在搜索框内右侧显示「匹配数 / 总数」
     if (matchEl) {
       if (searchQuery) {
@@ -923,8 +886,14 @@ function init(): void {
 
   /** 将 tab 条中的指定 tab 平滑滚动到可视区中央 */
   function centerTab(tabs: HTMLDivElement, tab: HTMLElement): void {
+    // tab.offsetLeft 相对定位祖先（面板）而非滚动容器，直接用会偏移；
+    // 用 getBoundingClientRect 算出 tab 相对 tabs 当前视口的位置。
+    const tabsRect = tabs.getBoundingClientRect();
+    const tabRect = tab.getBoundingClientRect();
     const target =
-      tab.offsetLeft - (tabs.clientWidth - tab.offsetWidth) / 2;
+      tabs.scrollLeft +
+      (tabRect.left - tabsRect.left) -
+      (tabsRect.width - tabRect.width) / 2;
     tabs.scrollTo({ left: Math.max(0, target), behavior: 'smooth' });
   }
 

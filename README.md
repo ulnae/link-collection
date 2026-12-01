@@ -109,11 +109,12 @@ npm run build      # 一次性完整构建（先生成图标，再打包内容�
 npm run icons      # 仅重新生成插件图标（assets/icon.svg → 16/32/48/128 PNG）
 npm run pack       # 构建 + 压缩为 link-collection-v{version}.zip（本地模拟发版产物）
 npm run typecheck  # TypeScript 类型检查（不产出文件）
+npm run test       # 纯函数单元测试（node:test，无需新增依赖）
 ```
 
 ### 发版流程（tag → 自动 Release）
 
-推送 `v` 开头的标签即可，GitHub Actions 会自动完成：版本号校验 → 安装依赖 → 类型检查 → 构建 → 压缩为 zip → 创建 GitHub Release 并上传压缩包（工作流见 `.github/workflows/release.yml`）。
+推送 `v` 开头的标签即可，GitHub Actions 会自动完成：版本号校验 → 安装依赖 → 类型检查 → 单元测试 → 构建 → 压缩为 zip → 创建 GitHub Release 并上传压缩包（工作流见 `.github/workflows/release.yml`）。
 
 #### 一键发版（推荐）
 
@@ -169,9 +170,12 @@ link-easy/
 │   ├── icon.svg           # 图标源文件（iOS 渐变圆角底 + 链条图形）
 │   └── icon-{16,32,48,128}.png  # 各尺寸插件图标
 ├── src/
-│   ├── content.ts         # 内容脚本（约 940 行）：链接识别、搜索高亮、图片懒加载、悬浮窗交互
+│   ├── content.ts         # 内容脚本：链接识别、搜索高亮、图片懒加载、悬浮窗交互
 │   ├── background.ts      # Service Worker：调用 chrome.downloads 实现下载
-│   └── style.ts           # iOS 风格样式（字符串形式注入 Shadow DOM）
+│   ├── style.ts           # iOS 风格样式（字符串形式注入 Shadow DOM）
+│   └── utils.ts           # 纯函数：URL 解析、srcset/CSS url()、搜索匹配与高亮
+├── tests/
+│   └── utils.test.mjs     # 单元测试（node:test + esbuild 转译 TS，零新增依赖）
 ├── dist/                  # 构建产物（即「加载已解压扩展」的目录）
 │   ├── manifest.json
 │   ├── content.js
@@ -191,7 +195,8 @@ link-easy/
 - **列表渲染**：`renderList()` 对当前分类（经搜索过滤后）的链接做全量渲染，未做虚拟滚动；如需应对超长列表可自行改造；
 - **媒体行**：视频/音频行默认为普通单行（含「播放」按钮），展开后通过 `data-open="true"` 切换为纵向卡片；播放器首次展开时才创建；
 - **下载**：内容脚本发消息给 `src/background.ts`，由后者调用 `chrome.downloads.download`（需 `downloads` 权限）；后台不可用时降级为 `<a download>` 方式；
-- **图标**：改 `assets/icon.svg` 后运行 `npm run icons` 重新生成 PNG。
+- **图标**：改 `assets/icon.svg` 后运行 `npm run icons` 重新生成 PNG；注意 resvg 2.6.2 中传入 `shapeRendering: 'geometricPrecision'` 会让 `fitTo` 缩放失效，生成脚本已避开该选项。
+- **纯函数与测试**：URL 解析、srcset/CSS url() 提取、搜索匹配与高亮区间等纯函数集中在 `src/utils.ts`；`npm test` 用 Node 内置 test runner 配合 esbuild 转译直接测试 TS 源码，无需新增依赖。修改这些函数时请同步补充测试。
 
 ---
 

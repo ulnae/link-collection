@@ -9,7 +9,8 @@
     "icons": "node scripts/gen-icons.mjs",
     "pack": "node scripts/pack.mjs",
     "release": "node scripts/release.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/utils.test.mjs"
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",
